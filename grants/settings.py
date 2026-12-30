@@ -15,6 +15,9 @@ CONFIG_DIR = ROOT / "config"
 
 @dataclass(frozen=True)
 class Settings:
+    search_provider: str      # serper | brightdata
+    fetch_provider: str       # direct | brightdata
+    serper_api_key: str
     brightdata_api_key: str
     serp_zone: str
     unlocker_zone: str
@@ -31,6 +34,9 @@ def load_settings() -> Settings:
     if not db.is_absolute():
         db = ROOT / db
     return Settings(
+        search_provider=os.getenv("SEARCH_PROVIDER", "serper").lower(),
+        fetch_provider=os.getenv("FETCH_PROVIDER", "direct").lower(),
+        serper_api_key=os.getenv("SERPER_API_KEY", ""),
         brightdata_api_key=os.getenv("BRIGHTDATA_API_KEY", ""),
         serp_zone=os.getenv("BRIGHTDATA_SERP_ZONE", "serp_api1"),
         unlocker_zone=os.getenv("BRIGHTDATA_UNLOCKER_ZONE", "web_unlocker1"),

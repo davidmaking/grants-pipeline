@@ -23,16 +23,17 @@ def cmd_queries(_args) -> None:
 
 
 def cmd_discover(args) -> None:
-    from .brightdata import BrightData
     from .discover import Discovery
     from .llm import make_llm
+    from .providers import make_providers
 
     s = load_settings()
     conn = db.connect(s.db_path)
-    bd = BrightData(s.brightdata_api_key, s.serp_zone, s.unlocker_zone)
+    search, fetcher, linkedin = make_providers(s, linkedin=not args.no_linkedin)
     llm = make_llm(s)
-    print(f"Running discovery with {llm.name} ...")
-    stats = Discovery(bd, llm, conn, enrich_linkedin=not args.no_linkedin).run(
+    print(f"Running discovery: search={s.search_provider}, fetch={s.fetch_provider}, "
+          f"linkedin={'on' if linkedin else 'off'}, model={llm.name}")
+    stats = Discovery(search, fetcher, llm, conn, linkedin=linkedin).run(
         max_queries=args.max_queries, max_candidates=args.max_candidates
     )
     print(json.dumps(stats.__dict__, indent=2))
@@ -52,7 +53,9 @@ def _rows(conn):
             "Award size": a.get("award_text", ""),
             "Eligibility": a.get("eligibility", ""),
             "Questions for shaping call": " | ".join(a.get("questions_for_shaping_call", [])),
-            "Official page": row["official_url"],
+            "Official page": row["official_url"] if a.get("official_page_found", True)
+                             else (row["official_url"] + " (could not fetch)" if row["official_url"]
+                                   else "not found"),
             "Found via": row["lead_url"],
         }
 
@@ -86,7 +89,7 @@ def main() -> None:
     d.add_argument("--max-candidates", type=int, default=15,
                    help="most keyword-matched leads to send to the model this run")
     d.add_argument("--no-linkedin", action="store_true",
-                   help="skip Bright Data's LinkedIn post scraper (use search snippets only)")
+                   help="skip the LinkedIn post scraper (always off unless SEARCH or FETCH uses Bright Data)")
     d.set_defaults(func=cmd_discover)
 
     sub.add_parser("list", help="show qualified opportunities").set_defaults(func=cmd_list)

@@ -14,8 +14,11 @@ from urllib.parse import urlparse
 import yaml
 
 from . import db, scoring
-from .brightdata import BrightData, BrightDataError, SearchResult
+from .brightdata import BrightDataError, SearchResult
 from .llm import LLM, LLMError
+from .web import WebError
+
+PROVIDER_ERRORS = (BrightDataError, WebError, LLMError)
 from .schemas import LeadTriage, OpportunityAssessment
 from .settings import load_yaml
 
@@ -31,13 +34,21 @@ TRIAGE_SYSTEM = f"""You screen search results for a grants pipeline.
 Decide what kind of item each result is. "open_call" means applications, proposals,
 nominations or letters of inquiry are being accepted now or soon. Announcements of
 past awards, events, job postings and commentary are not open calls.
-Set relevant_to_profile to true only if the opportunity could plausibly fund the
-organizations or needs described in the profile.
-Use "" for program_name or funder when the text does not say. {UNTRUSTED_NOTE}"""
+Set relevant_to_profile to true if the opportunity could plausibly fund the
+organizations or needs described in the profile. Do not reject an opportunity only
+because it names nonprofits or NGOs as applicants: whether a university-based
+initiative qualifies is checked later. Reject calls for conference papers or
+presentations, scholarships for individual students, and opportunities limited to
+countries other than the United States.
+funder is the organization that gives the money, never the person or page that shared
+the post. Use "" (not "Unknown") for program_name or funder when the text does not say. {UNTRUSTED_NOTE}"""
 
 ASSESS_SYSTEM = f"""You qualify funding opportunities for the organizations in the profile.
 Extract facts only from the provided page and post text; never invent deadlines or amounts.
 Write deadline as YYYY-MM-DD or "" if none is stated; set rolling when the page says so.
+funder is the organization that gives the money, not whoever posted about it. If the
+official page is missing or describes a different program than the lead, rely on the lead
+text and lower odds accordingly.
 Score each factor from 1 to 5:
 - fit: how closely the funder's stated purpose matches a need in the profile.
 - odds: 5 = open competition aimed at organizations like ours; 1 = invitation only with no relationship.
@@ -64,15 +75,20 @@ class RunStats:
 # ---- pure helpers (unit-tested) -------------------------------------------
 
 
+def _norm(text: str) -> str:
+    """Lowercase, treat hyphens and dashes as spaces, collapse whitespace."""
+    return re.sub(r"\s+", " ", re.sub(r"[-\u2010-\u2014]", " ", text.lower()))
+
+
 def keyword_match(text: str, cfg: dict) -> bool:
-    low = text.lower()
+    low = _norm(text)
     has_call = any(_contains(low, p) for p in cfg["call_phrases"])
     has_topic = any(_contains(low, t) for t in cfg["topics"])
     return has_call and has_topic
 
 
 def _contains(text: str, phrase: str) -> bool:
-    return re.search(r"(?<!\w)" + re.escape(phrase.lower()) + r"(?!\w)", text) is not None
+    return re.search(r"(?<!\w)" + re.escape(_norm(phrase)) + r"(?!\w)", text) is not None
 
 
 def domain(url: str) -> str:
@@ -97,6 +113,23 @@ def dedupe_key(funder: str, program: str, fallback_url: str) -> str:
     return key if key != "|" else fallback_url
 
 
+def _known(name: str) -> str:
+    return "" if name.strip().lower() in {"", "unknown", "n/a", "none", "not specified"} else name.strip()
+
+
+def official_page_queries(program: str, funder: str) -> list[str]:
+    """Narrowest first; stop at the first query that finds a non-social page."""
+    program, funder = _known(program), _known(funder)
+    queries = []
+    if program and funder:
+        queries.append(f'"{program}" "{funder}" apply')
+    if funder:
+        queries.append(f'"{funder}" grants apply')
+    if program:
+        queries.append(f'"{program}" apply')
+    return queries
+
+
 def untrusted(label: str, text: str) -> str:
     return f'<untrusted source="{label}">\n{text}\n</untrusted>'
 
@@ -105,13 +138,22 @@ def untrusted(label: str, text: str) -> str:
 
 
 class Discovery:
-    def __init__(self, bd: BrightData, llm: LLM, conn, *, enrich_linkedin: bool = True):
-        self.bd = bd
+    def __init__(self, search, fetcher, llm: LLM, conn, *, linkedin=None):
+        """search: has .search(); fetcher: has .fetch_markdown();
+        linkedin: optional, has .linkedin_post() (Bright Data only)."""
+        self.searcher = search
+        self.fetcher = fetcher
+        self.linkedin = linkedin
         self.llm = llm
         self.conn = conn
-        self.enrich_linkedin = enrich_linkedin
         self.cfg = load_yaml("search.yaml")
-        self.profile_text = yaml.safe_dump(load_yaml("profile.yaml"), sort_keys=False)
+        profile = load_yaml("profile.yaml")
+        self.profile_text = yaml.safe_dump(profile, sort_keys=False)
+        # Short version for triage, which runs on every keyword match.
+        self.profile_brief = (
+            "Applicants: " + "; ".join(a["name"] for a in profile["applicants"]) + ". "
+            "Geography: " + profile["geography"] + ".\nNeeds:\n- " + "\n- ".join(profile["needs"])
+        )
 
     def run(self, max_queries: int | None = None, max_candidates: int = 15) -> RunStats:
         stats = RunStats()
@@ -124,8 +166,8 @@ class Discovery:
         for source, query in queries:
             stats.queries += 1
             try:
-                results = self.bd.search(query, recency=self.cfg.get("recency", "w"))
-            except BrightDataError as err:
+                results = self.searcher.search(query, recency=self.cfg.get("recency", "w"))
+            except PROVIDER_ERRORS as err:
                 stats.errors.append(str(err))
                 continue
             stats.results += len(results)
@@ -151,7 +193,7 @@ class Discovery:
                              description=row["snippet"], query=row["query"])
             try:
                 self._process(row["source"], r, stats)
-            except (BrightDataError, LLMError) as err:
+            except PROVIDER_ERRORS as err:
                 stats.errors.append(f"{r.link}: {err}")
                 db.set_lead_status(self.conn, r.link, "error", note=str(err)[:500])
             self.conn.commit()
@@ -163,7 +205,7 @@ class Discovery:
     def _process(self, src: str, r: SearchResult, stats: RunStats) -> None:
         triage = self.llm.structured(
             TRIAGE_SYSTEM,
-            f"PROFILE:\n{self.profile_text}\n\nSEARCH RESULT:\n"
+            f"PROFILE:\n{self.profile_brief}\n\nSEARCH RESULT:\n"
             + untrusted(r.link, f"Title: {r.title}\nSnippet: {r.description}"),
             LeadTriage,
         )
@@ -174,13 +216,18 @@ class Discovery:
         stats.open_calls += 1
 
         post_text, links = "", []
-        if src == "linkedin" and self.enrich_linkedin:
-            post = self.bd.linkedin_post(r.link)
+        if src == "linkedin" and self.linkedin is not None:
+            post = self.linkedin.linkedin_post(r.link)
             post_text = (post.get("post_text") or "")[:MAX_POST_CHARS]
             links = [l for l in post.get("embedded_links") or [] if isinstance(l, str)]
 
         official = self._find_official_page(src, r, triage, links)
-        page = self.bd.fetch_markdown(official)[:MAX_PAGE_CHARS] if official else ""
+        page = ""
+        if official:
+            try:
+                page = self.fetcher.fetch_markdown(official)[:MAX_PAGE_CHARS]
+            except PROVIDER_ERRORS as err:  # assess from the lead text alone
+                stats.errors.append(f"{official}: {err}")
 
         context = [f"TODAY: {date.today().isoformat()}", f"PROFILE:\n{self.profile_text}",
                    "LEAD:\n" + untrusted(r.link, f"{r.title}\n{r.description}\n{post_text}")]
@@ -195,11 +242,12 @@ class Discovery:
             return
         points = scoring.score(fit=a.fit, odds=a.odds, size=a.size, effort=a.effort,
                                eligibility=a.eligibility, deadline=a.deadline, rolling=a.rolling)
-        record = a.model_dump() | {"lead_title": r.title, "source": src}
+        record = a.model_dump() | {"lead_title": r.title, "source": src,
+                                   "official_page_found": bool(page)}
         is_new = db.upsert_opportunity(
             self.conn,
             dedupe_key=dedupe_key(a.funder, a.program_name, official or r.link),
-            lead_url=r.link, official_url=official or r.link,
+            lead_url=r.link, official_url=official,
             decision=scoring.decision(points), score=points, deadline=a.deadline,
             assessment=record, model=self.llm.name,
         )
@@ -213,10 +261,8 @@ class Discovery:
                 return link
         if src == "web" and is_official_candidate(r.link, self.cfg):
             return r.link
-        name = " ".join(f'"{x}"' for x in (triage.program_name, triage.funder) if x)
-        if not name:
-            return ""
-        for hit in self.bd.search(f"{name} apply", recency="", num=10):
-            if is_official_candidate(hit.link, self.cfg):
-                return hit.link
+        for query in official_page_queries(triage.program_name, triage.funder):
+            for hit in self.searcher.search(query, recency="", num=10):
+                if is_official_candidate(hit.link, self.cfg):
+                    return hit.link
         return ""

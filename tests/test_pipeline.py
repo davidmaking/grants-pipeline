@@ -7,10 +7,12 @@ from datetime import date
 
 from grants import db, scoring
 from grants.brightdata import SearchResult, parse_serp
-from grants.discover import Discovery, dedupe_key, is_official_candidate, keyword_match
+from grants.discover import (Discovery, dedupe_key, is_official_candidate, keyword_match,
+                             official_page_queries)
 from grants.llm.base import LLM, strict_schema
 from grants.schemas import LeadTriage, OpportunityAssessment
 from grants.settings import load_yaml
+from grants.web import html_to_text, parse_serper
 
 CFG = load_yaml("search.yaml")
 
@@ -21,6 +23,7 @@ def test_keyword_match_needs_call_phrase_and_topic():
     assert keyword_match("Applications open: civic tech fellowship", CFG)
     assert not keyword_match("Applications open for our bakery", CFG)
     assert not keyword_match("Thoughts on civic tech", CFG)
+    assert keyword_match("Applications open ... public-interest technology fellows", CFG)
     assert not keyword_match("reentryway", {"call_phrases": ["grant"], "topics": ["reentry"]})
 
 
@@ -117,7 +120,7 @@ class FakeLLM(LLM):
 def test_discovery_end_to_end(tmp_path):
     conn = db.connect(tmp_path / "t.db")
     bd = FakeBD()
-    stats = Discovery(bd, FakeLLM(), conn).run()
+    stats = Discovery(bd, bd, FakeLLM(), conn, linkedin=bd).run()
 
     assert stats.new_leads == 3
     assert stats.keyword_matches == 2        # the hike is filtered out without a model call
@@ -131,6 +134,48 @@ def test_discovery_end_to_end(tmp_path):
     assert statuses[AWARD_URL] == "triaged_out"
 
     # A second run finds nothing new and makes no duplicate opportunity.
-    again = Discovery(bd, FakeLLM(), conn).run()
+    again = Discovery(bd, bd, FakeLLM(), conn, linkedin=bd).run()
     assert again.new_leads == 0 and again.new_opportunities == 0
     assert conn.execute("SELECT COUNT(*) FROM opportunities").fetchone()[0] == 1
+
+
+def test_parse_serper():
+    data = {"organic": [{"title": "T", "link": "https://a.org", "snippet": "S", "position": 1},
+                        {"title": "no link"}]}
+    [r] = parse_serper(data, "q")
+    assert (r.title, r.link, r.description) == ("T", "https://a.org", "S")
+
+
+def test_html_to_text_drops_scripts_and_keeps_headings():
+    html = "<html><head><style>x{}</style></head><body><nav>Menu</nav><h2>Apply</h2>" \
+           "<p>Deadline: March 1, 2027.</p><script>evil()</script></body></html>"
+    text = html_to_text(html)
+    assert "## Apply" in text and "Deadline: March 1, 2027." in text
+    assert "evil" not in text and "Menu" not in text
+
+
+class SearchOnly(FakeBD):
+    """Serper-style setup: no LinkedIn scraper, so the official page comes from a name search."""
+
+    def search(self, query, recency="w", num=20):
+        if query.endswith(" apply"):
+            return [SearchResult("Civic AI Fund", OFFICIAL, "Apply now", query)]
+        return super().search(query, recency, num)
+
+
+def test_discovery_without_linkedin_scraper(tmp_path):
+    conn = db.connect(tmp_path / "t.db")
+    bd = SearchOnly()
+    stats = Discovery(bd, bd, FakeLLM(), conn, linkedin=None).run()
+    assert stats.new_opportunities == 1
+    assert bd.fetched == [OFFICIAL]
+
+
+def test_official_page_queries_fall_back_to_funder_name():
+    assert official_page_queries("Tinker Grants 2027", "Tinker Foundation") == [
+        '"Tinker Grants 2027" "Tinker Foundation" apply',
+        '"Tinker Foundation" grants apply',
+        '"Tinker Grants 2027" apply',
+    ]
+    assert official_page_queries("", "") == []
+    assert official_page_queries("Fellowship", "Unknown") == ['"Fellowship" apply']
