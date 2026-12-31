@@ -27,7 +27,8 @@ class GroqLLM(LLM):
     def name(self) -> str:
         return f"groq:{self.model}"
 
-    def _complete_json(self, system: str, user: str, output: type[BaseModel]) -> str:
+    def _complete_json(self, system: str, user: str, output: type[BaseModel],
+                       effort: str = "medium") -> str:
         # The free tier has a tokens-per-minute cap; wait out 429s instead of failing the run.
         for _ in range(MAX_RATE_LIMIT_WAITS):
             try:

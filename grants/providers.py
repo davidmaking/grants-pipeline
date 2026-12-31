@@ -26,14 +26,24 @@ def make_providers(s: Settings, *, linkedin: bool = True):
     else:
         raise ValueError(f"Unknown SEARCH_PROVIDER: {s.search_provider!r} (use serper or brightdata)")
 
-    if s.fetch_provider == "direct":
+    if s.fetch_provider == "auto":
+        # Plain request first; for sites that refuse automated requests, Serper's scrape
+        # service (if a key is set), then the Internet Archive's latest saved copy.
+        from .web import DirectFetcher, FallbackFetcher, SerperScraper, WaybackFetcher
+
+        chain = [DirectFetcher()]
+        if s.serper_api_key:
+            chain.append(SerperScraper(s.serper_api_key))
+        chain.append(WaybackFetcher())
+        fetcher = FallbackFetcher(chain)
+    elif s.fetch_provider == "direct":
         from .web import DirectFetcher
 
         fetcher = DirectFetcher()
     elif s.fetch_provider == "brightdata":
         fetcher = brightdata()
     else:
-        raise ValueError(f"Unknown FETCH_PROVIDER: {s.fetch_provider!r} (use direct or brightdata)")
+        raise ValueError(f"Unknown FETCH_PROVIDER: {s.fetch_provider!r} (use auto, direct or brightdata)")
 
     # LinkedIn post text needs Bright Data; only used when Bright Data is already in play.
     return search, fetcher, (bd if (linkedin and bd is not None) else None)

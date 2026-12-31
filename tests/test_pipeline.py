@@ -101,7 +101,7 @@ class FakeLLM(LLM):
     def __init__(self):
         super().__init__(0)
 
-    def _complete_json(self, system, user, output):
+    def _complete_json(self, system, user, output, effort="medium"):
         if output is LeadTriage:
             award = "Congrats" in user
             return LeadTriage(kind="award_announcement" if award else "open_call",
@@ -120,7 +120,7 @@ class FakeLLM(LLM):
 def test_discovery_end_to_end(tmp_path):
     conn = db.connect(tmp_path / "t.db")
     bd = FakeBD()
-    stats = Discovery(bd, bd, FakeLLM(), conn, linkedin=bd).run()
+    stats = Discovery(bd, bd, FakeLLM(), conn, linkedin=bd).run(watchlist=False)
 
     assert stats.new_leads == 3
     assert stats.keyword_matches == 2        # the hike is filtered out without a model call
@@ -134,7 +134,7 @@ def test_discovery_end_to_end(tmp_path):
     assert statuses[AWARD_URL] == "triaged_out"
 
     # A second run finds nothing new and makes no duplicate opportunity.
-    again = Discovery(bd, bd, FakeLLM(), conn, linkedin=bd).run()
+    again = Discovery(bd, bd, FakeLLM(), conn, linkedin=bd).run(watchlist=False)
     assert again.new_leads == 0 and again.new_opportunities == 0
     assert conn.execute("SELECT COUNT(*) FROM opportunities").fetchone()[0] == 1
 
@@ -166,7 +166,7 @@ class SearchOnly(FakeBD):
 def test_discovery_without_linkedin_scraper(tmp_path):
     conn = db.connect(tmp_path / "t.db")
     bd = SearchOnly()
-    stats = Discovery(bd, bd, FakeLLM(), conn, linkedin=None).run()
+    stats = Discovery(bd, bd, FakeLLM(), conn, linkedin=None).run(watchlist=False)
     assert stats.new_opportunities == 1
     assert bd.fetched == [OFFICIAL]
 
@@ -179,3 +179,80 @@ def test_official_page_queries_fall_back_to_funder_name():
     ]
     assert official_page_queries("", "") == []
     assert official_page_queries("Fellowship", "Unknown") == ['"Fellowship" apply']
+
+
+# ---- fetch fallbacks and watchlist -----------------------------------------
+
+from grants.discover import page_fingerprint
+from grants.web import FallbackFetcher, WebError
+
+
+class _Fails:
+    def fetch_markdown(self, url):
+        raise WebError("403")
+
+
+class _Works:
+    def fetch_markdown(self, url):
+        return "page text"
+
+
+def test_fallback_fetcher_uses_first_success_and_reports_it():
+    f = FallbackFetcher([_Fails(), _Works()])
+    assert f.fetch_markdown("https://x.org") == "page text"
+    assert f.used["https://x.org"] == "_Works"
+
+
+def test_fallback_fetcher_raises_with_all_errors():
+    import pytest
+    with pytest.raises(WebError, match="403 \\| 403"):
+        FallbackFetcher([_Fails(), _Fails()]).fetch_markdown("https://x.org")
+
+
+def test_fingerprint_ignores_dates_but_not_words():
+    a = page_fingerprint("Applications due March 1, 2027. Updated 12/29/2026")
+    b = page_fingerprint("Applications due March 1, 2027. Updated 12/30/2026")
+    c = page_fingerprint("Applications are now closed.")
+    assert a == b != c
+
+
+def test_watchlist_assesses_only_changed_pages(tmp_path, monkeypatch):
+    import grants.discover as d
+    real = d.load_yaml
+    monkeypatch.setattr(d, "load_yaml", lambda name: {"pages": [{"name": "F", "url": OFFICIAL}]}
+                        if name == "watchlist.yaml" else real(name))
+    conn = db.connect(tmp_path / "t.db")
+    bd = FakeBD()
+    first = Discovery(bd, bd, FakeLLM(), conn).run(max_queries=0)
+    assert (first.watch_checked, first.watch_changed, first.assessed) == (1, 1, 1)
+    second = Discovery(bd, bd, FakeLLM(), conn).run(max_queries=0)
+    assert (second.watch_changed, second.assessed) == (0, 0)  # same text -> no model call
+
+
+def test_same_official_page_is_one_opportunity(tmp_path):
+    conn = db.connect(tmp_path / "t.db")
+    args = dict(lead_url="l", decision="Watch", score=60, deadline="", assessment={}, model="m")
+    assert db.upsert_opportunity(conn, dedupe_key="renaissance|pbif", official_url="https://pbif.org/", **args)
+    assert not db.upsert_opportunity(conn, dedupe_key="pbif|pbif", official_url="https://pbif.org", **args)
+    assert conn.execute("SELECT COUNT(*) FROM opportunities").fetchone()[0] == 1
+
+
+def test_spending_cap_stops_model_calls():
+    import pytest
+    from grants.llm.base import BudgetExceeded
+    llm = FakeLLM()
+    llm.model, llm.PRICES, llm.budget_usd = "m", {"m": (1.0, 1.0)}, 0.01
+    llm.record_usage("m", 6000, 5000)  # $0.011
+    with pytest.raises(BudgetExceeded):
+        llm.structured("s", "u", LeadTriage)
+
+
+def test_same_program_under_different_funder_name_merges(tmp_path):
+    conn = db.connect(tmp_path / "t.db")
+    args = dict(lead_url="l", decision="Watch", score=60, deadline="", assessment={}, model="m")
+    assert db.upsert_opportunity(conn, dedupe_key="renaissance philanthropy|public benefit innovation fund",
+                                 official_url="https://a.org/funds", **args)
+    assert not db.upsert_opportunity(conn, dedupe_key="pbif|public benefit innovation fund pbif",
+                                     official_url="https://b.org", **args)
+    assert db.upsert_opportunity(conn, dedupe_key="x|fellowship", official_url="https://c.org", **args)
+    assert db.upsert_opportunity(conn, dedupe_key="y|fellowship program", official_url="https://d.org", **args)

@@ -6,6 +6,7 @@ full assessment only on leads the model triages as open calls.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 from datetime import date
@@ -15,7 +16,7 @@ import yaml
 
 from . import db, scoring
 from .brightdata import BrightDataError, SearchResult
-from .llm import LLM, LLMError
+from .llm import LLM, BudgetExceeded, LLMError
 from .web import WebError
 
 PROVIDER_ERRORS = (BrightDataError, WebError, LLMError)
@@ -45,6 +46,9 @@ the post. Use "" (not "Unknown") for program_name or funder when the text does n
 
 ASSESS_SYSTEM = f"""You qualify funding opportunities for the organizations in the profile.
 Extract facts only from the provided page and post text; never invent deadlines or amounts.
+Set is_open_opportunity to false if the page says applications are closed and no future
+round is announced. A funder page listing several programs: assess the one most relevant
+to the profile.
 Write deadline as YYYY-MM-DD or "" if none is stated; set rolling when the page says so.
 funder is the organization that gives the money, not whoever posted about it. If the
 official page is missing or describes a different program than the lead, rely on the lead
@@ -69,6 +73,8 @@ class RunStats:
     open_calls: int = 0
     assessed: int = 0
     new_opportunities: int = 0
+    watch_checked: int = 0
+    watch_changed: int = 0
     errors: list[str] = field(default_factory=list)
 
 
@@ -130,6 +136,12 @@ def official_page_queries(program: str, funder: str) -> list[str]:
     return queries
 
 
+def page_fingerprint(text: str) -> str:
+    """Hash of a page's words, ignoring digits so dates and counters don't count as changes."""
+    words = re.sub(r"\d+", "", _norm(text))
+    return hashlib.sha256(words.encode()).hexdigest()
+
+
 def untrusted(label: str, text: str) -> str:
     return f'<untrusted source="{label}">\n{text}\n</untrusted>'
 
@@ -155,18 +167,20 @@ class Discovery:
             "Geography: " + profile["geography"] + ".\nNeeds:\n- " + "\n- ".join(profile["needs"])
         )
 
-    def run(self, max_queries: int | None = None, max_candidates: int = 15) -> RunStats:
+    def run(self, max_queries: int | None = None, max_candidates: int = 15,
+            recency: str | None = None, watchlist: bool = True) -> RunStats:
         stats = RunStats()
+        recency = recency if recency is not None else self.cfg.get("recency", "w")
         queries = [("linkedin", q) for q in self.cfg["linkedin_queries"]] + [
             ("web", q) for q in self.cfg["web_queries"]
         ]
-        if max_queries:
+        if max_queries is not None:
             queries = queries[:max_queries]
 
         for source, query in queries:
             stats.queries += 1
             try:
-                results = self.searcher.search(query, recency=self.cfg.get("recency", "w"))
+                results = self.searcher.search(query, recency=recency)
             except PROVIDER_ERRORS as err:
                 stats.errors.append(str(err))
                 continue
@@ -193,13 +207,44 @@ class Discovery:
                              description=row["snippet"], query=row["query"])
             try:
                 self._process(row["source"], r, stats)
+            except BudgetExceeded as err:
+                stats.errors.append(str(err))
+                break
             except PROVIDER_ERRORS as err:
                 stats.errors.append(f"{r.link}: {err}")
                 db.set_lead_status(self.conn, r.link, "error", note=str(err)[:500])
             self.conn.commit()
+        if watchlist and not any("Spending cap" in e for e in stats.errors):
+            try:
+                self._check_watchlist(stats)
+            except BudgetExceeded as err:
+                stats.errors.append(str(err))
         db.log(self.conn, "discovery_run", stats.__dict__)
         self.conn.commit()
         return stats
+
+    # ---- funder watchlist: re-assess a page only when its text changes ----
+    def _check_watchlist(self, stats: RunStats) -> None:
+        for entry in load_yaml("watchlist.yaml").get("pages", []):
+            url = entry["url"]
+            stats.watch_checked += 1
+            try:
+                page = self.fetcher.fetch_markdown(url)
+            except PROVIDER_ERRORS as err:
+                stats.errors.append(f"watchlist {url}: {err}")
+                continue
+            if not db.watch_page_changed(self.conn, url, page_fingerprint(page)):
+                continue
+            stats.watch_changed += 1
+            try:
+                self._assess_and_store(
+                    lead_url=url, lead_title=entry.get("name", url),
+                    lead_text=entry.get("note", ""), official=url,
+                    page=page[:MAX_PAGE_CHARS], src="watchlist", stats=stats,
+                )
+            except PROVIDER_ERRORS as err:
+                stats.errors.append(f"watchlist {url}: {err}")
+            self.conn.commit()
 
     # one lead, end to end
     def _process(self, src: str, r: SearchResult, stats: RunStats) -> None:
@@ -208,6 +253,7 @@ class Discovery:
             f"PROFILE:\n{self.profile_brief}\n\nSEARCH RESULT:\n"
             + untrusted(r.link, f"Title: {r.title}\nSnippet: {r.description}"),
             LeadTriage,
+            effort="low",
         )
         if triage.kind != "open_call" or not triage.relevant_to_profile:
             db.set_lead_status(self.conn, r.link, "triaged_out", triage=triage.model_dump(),
@@ -229,30 +275,41 @@ class Discovery:
             except PROVIDER_ERRORS as err:  # assess from the lead text alone
                 stats.errors.append(f"{official}: {err}")
 
+        is_open = self._assess_and_store(
+            lead_url=r.link, lead_title=r.title,
+            lead_text=f"{r.title}\n{r.description}\n{post_text}",
+            official=official, page=page, src=src, stats=stats,
+        )
+        if is_open:
+            db.set_lead_status(self.conn, r.link, "promoted", triage=triage.model_dump())
+        else:
+            db.set_lead_status(self.conn, r.link, "triaged_out", triage=triage.model_dump(),
+                               note="assessment: not an open opportunity")
+
+    def _assess_and_store(self, *, lead_url: str, lead_title: str, lead_text: str,
+                          official: str, page: str, src: str, stats: RunStats) -> bool:
+        """Assess one opportunity and save it if open. Returns whether it is open."""
         context = [f"TODAY: {date.today().isoformat()}", f"PROFILE:\n{self.profile_text}",
-                   "LEAD:\n" + untrusted(r.link, f"{r.title}\n{r.description}\n{post_text}")]
+                   "LEAD:\n" + untrusted(lead_url, lead_text)]
         if page:
             context.append("OFFICIAL PAGE:\n" + untrusted(official, page))
         a = self.llm.structured(ASSESS_SYSTEM, "\n\n".join(context), OpportunityAssessment)
         stats.assessed += 1
-
         if not a.is_open_opportunity:
-            db.set_lead_status(self.conn, r.link, "triaged_out", triage=triage.model_dump(),
-                               note="assessment: not an open opportunity")
-            return
+            return False
         points = scoring.score(fit=a.fit, odds=a.odds, size=a.size, effort=a.effort,
                                eligibility=a.eligibility, deadline=a.deadline, rolling=a.rolling)
-        record = a.model_dump() | {"lead_title": r.title, "source": src,
+        record = a.model_dump() | {"lead_title": lead_title, "source": src,
                                    "official_page_found": bool(page)}
         is_new = db.upsert_opportunity(
             self.conn,
-            dedupe_key=dedupe_key(a.funder, a.program_name, official or r.link),
-            lead_url=r.link, official_url=official,
+            dedupe_key=dedupe_key(a.funder, a.program_name, official or lead_url),
+            lead_url=lead_url, official_url=official,
             decision=scoring.decision(points), score=points, deadline=a.deadline,
             assessment=record, model=self.llm.name,
         )
         stats.new_opportunities += int(is_new)
-        db.set_lead_status(self.conn, r.link, "promoted", triage=triage.model_dump())
+        return True
 
     def _find_official_page(self, src: str, r: SearchResult, triage: LeadTriage,
                             links: list[str]) -> str:

@@ -74,7 +74,10 @@ class DirectFetcher:
             raise WebError(f"Fetch failed for {url} ({resp.status_code})")
         if "html" not in resp.headers.get("content-type", "html"):
             raise WebError(f"Not an HTML page: {url} ({resp.headers.get('content-type')})")
-        return html_to_text(resp.text)
+        text = html_to_text(resp.text)
+        if len(text) < 200:  # script-rendered page or a bot-check interstitial
+            raise WebError(f"Too little text from {url} ({len(text)} chars)")
+        return text
 
 
 class _TextExtractor(HTMLParser):
@@ -112,3 +115,74 @@ def html_to_text(html: str) -> str:
     text = re.sub(r"[ \t\r\f\v]+", " ", text)
     text = re.sub(r"\n\s*\n+", "\n\n", text)
     return text.strip()
+
+
+SERPER_SCRAPE_URL = "https://scrape.serper.dev"
+WAYBACK_AVAILABLE_URL = "https://archive.org/wayback/available"
+
+
+class SerperScraper:
+    """Fetch a page through Serper's scrape service (counts against Serper credits)."""
+
+    def __init__(self, api_key: str, timeout: int = 60):
+        if not api_key:
+            raise WebError("SERPER_API_KEY is not set (see .env.example).")
+        self.timeout = timeout
+        self.session = requests.Session()
+        self.session.headers.update({"X-API-KEY": api_key, "Content-Type": "application/json"})
+
+    def fetch_markdown(self, url: str) -> str:
+        resp = self.session.post(SERPER_SCRAPE_URL, json={"url": url}, timeout=self.timeout)
+        if resp.status_code != 200:
+            raise WebError(f"Serper scrape failed for {url} ({resp.status_code}): {resp.text[:200]}")
+        text = (resp.json().get("text") or "").strip()
+        if not text:
+            raise WebError(f"Serper scrape returned no text for {url}")
+        return text
+
+
+class WaybackFetcher:
+    """The Internet Archive's most recent saved copy of a page, labelled with its date."""
+
+    def __init__(self, timeout: int = 45):
+        self.timeout = timeout
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": USER_AGENT})
+
+    def fetch_markdown(self, url: str) -> str:
+        try:
+            info = self.session.get(WAYBACK_AVAILABLE_URL, params={"url": url},
+                                    timeout=self.timeout).json()
+        except (requests.RequestException, ValueError) as err:
+            raise WebError(f"Wayback lookup failed for {url}: {err}") from err
+        snap = (info.get("archived_snapshots") or {}).get("closest") or {}
+        if not snap.get("available"):
+            raise WebError(f"No archived copy of {url}")
+        ts = snap["timestamp"]
+        # "id_" asks for the original page without the archive's toolbar.
+        raw_url = f"https://web.archive.org/web/{ts}id_/{url}"
+        resp = self.session.get(raw_url, timeout=self.timeout)
+        if resp.status_code != 200:
+            raise WebError(f"Archived copy unavailable for {url} ({resp.status_code})")
+        saved = f"{ts[:4]}-{ts[4:6]}-{ts[6:8]}"
+        return (f"[Archived copy saved {saved}; details may be out of date]\n\n"
+                + html_to_text(resp.text))
+
+
+class FallbackFetcher:
+    """Try each fetcher in order; the first that returns text wins."""
+
+    def __init__(self, fetchers: list):
+        self.fetchers = fetchers
+        self.used: dict[str, str] = {}  # url -> fetcher class name, for reporting
+
+    def fetch_markdown(self, url: str) -> str:
+        errors = []
+        for f in self.fetchers:
+            try:
+                text = f.fetch_markdown(url)
+                self.used[url] = type(f).__name__
+                return text
+            except WebError as err:
+                errors.append(str(err))
+        raise WebError(" | ".join(errors))

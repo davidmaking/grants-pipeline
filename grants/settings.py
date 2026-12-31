@@ -16,7 +16,7 @@ CONFIG_DIR = ROOT / "config"
 @dataclass(frozen=True)
 class Settings:
     search_provider: str      # serper | brightdata
-    fetch_provider: str       # direct | brightdata
+    fetch_provider: str       # auto | direct | brightdata
     serper_api_key: str
     brightdata_api_key: str
     serp_zone: str
@@ -25,6 +25,7 @@ class Settings:
     groq_model: str
     anthropic_model: str
     llm_min_interval: float
+    llm_budget_usd: float      # spending cap per run (paid providers)
     db_path: Path
 
 
@@ -35,7 +36,7 @@ def load_settings() -> Settings:
         db = ROOT / db
     return Settings(
         search_provider=os.getenv("SEARCH_PROVIDER", "serper").lower(),
-        fetch_provider=os.getenv("FETCH_PROVIDER", "direct").lower(),
+        fetch_provider=os.getenv("FETCH_PROVIDER", "auto").lower(),
         serper_api_key=os.getenv("SERPER_API_KEY", ""),
         brightdata_api_key=os.getenv("BRIGHTDATA_API_KEY", ""),
         serp_zone=os.getenv("BRIGHTDATA_SERP_ZONE", "serp_api1"),
@@ -44,6 +45,7 @@ def load_settings() -> Settings:
         groq_model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
         anthropic_model=os.getenv("ANTHROPIC_MODEL", "claude-opus-5-5"),
         llm_min_interval=float(os.getenv("LLM_MIN_INTERVAL_SECONDS", "6.5")),
+        llm_budget_usd=float(os.getenv("LLM_BUDGET_USD", "0.50")),
         db_path=db,
     )
 

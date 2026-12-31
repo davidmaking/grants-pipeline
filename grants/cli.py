@@ -34,8 +34,21 @@ def cmd_discover(args) -> None:
     print(f"Running discovery: search={s.search_provider}, fetch={s.fetch_provider}, "
           f"linkedin={'on' if linkedin else 'off'}, model={llm.name}")
     stats = Discovery(search, fetcher, llm, conn, linkedin=linkedin).run(
-        max_queries=args.max_queries, max_candidates=args.max_candidates
+        max_queries=args.max_queries, max_candidates=args.max_candidates,
+        recency=args.recency, watchlist=not args.no_watchlist,
     )
+    if llm.calls:
+        spent = llm.spend_usd
+        cost = f", about ${spent:.3f}" if spent is not None else ""
+        print(f"Model: {llm.calls} calls, {llm.input_tokens:,} tokens in, "
+              f"{llm.output_tokens:,} out{cost}")
+    used = getattr(fetcher, "used", {})
+    if used:
+        fallbacks = {u: f for u, f in used.items() if f != "DirectFetcher"}
+        if fallbacks:
+            print("Pages fetched via fallback:")
+            for u, f in fallbacks.items():
+                print(f"  {f}: {u}")
     print(json.dumps(stats.__dict__, indent=2))
 
 
@@ -88,6 +101,9 @@ def main() -> None:
     d.add_argument("--max-queries", type=int, default=None, help="run only the first N queries")
     d.add_argument("--max-candidates", type=int, default=15,
                    help="most keyword-matched leads to send to the model this run")
+    d.add_argument("--recency", choices=["d", "w", "m", "y", ""], default=None,
+                   help="override config: past day/week/month/year, or '' for any time")
+    d.add_argument("--no-watchlist", action="store_true", help="skip the funder watchlist")
     d.add_argument("--no-linkedin", action="store_true",
                    help="skip the LinkedIn post scraper (always off unless SEARCH or FETCH uses Bright Data)")
     d.set_defaults(func=cmd_discover)
