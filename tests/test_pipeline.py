@@ -256,3 +256,37 @@ def test_same_program_under_different_funder_name_merges(tmp_path):
                                      official_url="https://b.org", **args)
     assert db.upsert_opportunity(conn, dedupe_key="x|fellowship", official_url="https://c.org", **args)
     assert db.upsert_opportunity(conn, dedupe_key="y|fellowship program", official_url="https://d.org", **args)
+
+
+# ---- Grants.gov and generated queries -----------------------------------------
+
+def test_grantsgov_hit_and_synopsis():
+    from grants.grantsgov import parse_hit, synopsis_text, GrantsGov
+    from grants.web import WebError
+    import pytest
+    r = parse_hit({"id": "364463", "title": "Second Chance Act TTA", "agency": "BJA",
+                   "closeDate": "01/04/2027", "oppStatus": "posted", "number": "O-BJA-1"}, "reentry")
+    assert r.link == "https://www.grants.gov/search-results-detail/364463"
+    assert "closes 01/04/2027" in r.description
+    text = synopsis_text({"opportunityTitle": "Second Chance Act TTA", "opportunityNumber": "O-BJA-1",
+        "synopsis": {"agencyName": "BJA", "responseDateStr": "2027-01-04", "awardCeilingFormatted": "$1,000,000",
+                     "applicantTypes": [{"description": "Public and State controlled institutions of higher education"}],
+                     "synopsisDesc": "<p>" + "Supports reentry programs. " * 10 + "</p>"}})
+    assert "higher education" in text and "Supports reentry" in text and "<p>" not in text
+    with pytest.raises(WebError):
+        GrantsGov().fetch_markdown("https://example.org/page")  # leaves other URLs to the chain
+
+
+def test_generated_queries_rotate_weekly():
+    from grants.discover import generated_queries
+    cfg = {"generated": {"per_run": 2, "phrases": ["RFP"], "topics": ["a", "b", "c"]}}
+    w1, w2 = generated_queries(cfg, week=1), generated_queries(cfg, week=2)
+    assert w1 == ['site:linkedin.com/posts ("RFP") "c"', 'site:linkedin.com/posts ("RFP") "a"']
+    assert w2 != w1 and len(w2) == 2
+    assert generated_queries({}) == []
+
+
+def test_placeholder_deadline_counts_as_rolling():
+    from datetime import date
+    from grants import scoring
+    assert scoring.runway("2076-10-15", False, today=date(2026, 12, 30)) == 4

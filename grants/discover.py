@@ -136,6 +136,21 @@ def official_page_queries(program: str, funder: str) -> list[str]:
     return queries
 
 
+def generated_queries(cfg: dict, week: int | None = None) -> list[str]:
+    """LinkedIn queries built from topic x call-phrase lists in search.yaml, a few topics
+    per run, rotating weekly so every topic is covered without spending many searches."""
+    g = cfg.get("generated") or {}
+    topics, phrases = g.get("topics") or [], g.get("phrases") or []
+    if not topics or not phrases:
+        return []
+    per_run = min(g.get("per_run", 4), len(topics))
+    week = date.today().isocalendar().week if week is None else week
+    start = (week * per_run) % len(topics)
+    picked = [topics[(start + i) % len(topics)] for i in range(per_run)]
+    any_phrase = " OR ".join(f'"{p}"' for p in phrases)
+    return [f'site:linkedin.com/posts ({any_phrase}) "{t}"' for t in picked]
+
+
 def page_fingerprint(text: str) -> str:
     """Hash of a page's words, ignoring digits so dates and counters don't count as changes."""
     words = re.sub(r"\d+", "", _norm(text))
@@ -150,12 +165,13 @@ def untrusted(label: str, text: str) -> str:
 
 
 class Discovery:
-    def __init__(self, search, fetcher, llm: LLM, conn, *, linkedin=None):
+    def __init__(self, search, fetcher, llm: LLM, conn, *, linkedin=None, grantsgov=None):
         """search: has .search(); fetcher: has .fetch_markdown();
         linkedin: optional, has .linkedin_post() (Bright Data only)."""
         self.searcher = search
         self.fetcher = fetcher
         self.linkedin = linkedin
+        self.grantsgov = grantsgov  # optional, has .search(keyword)
         self.llm = llm
         self.conn = conn
         self.cfg = load_yaml("search.yaml")
@@ -173,7 +189,7 @@ class Discovery:
         recency = recency if recency is not None else self.cfg.get("recency", "w")
         queries = [("linkedin", q) for q in self.cfg["linkedin_queries"]] + [
             ("web", q) for q in self.cfg["web_queries"]
-        ]
+        ] + [("linkedin", q) for q in generated_queries(self.cfg)]
         if max_queries is not None:
             queries = queries[:max_queries]
 
@@ -196,6 +212,9 @@ class Discovery:
                 else:
                     db.set_lead_status(self.conn, r.link, "filtered_out", note="no keyword match")
             self.conn.commit()
+
+        if self.grantsgov is not None and max_queries != 0:
+            self._search_grantsgov(stats)
 
         # New keyword matches plus any backlog left over from earlier runs, oldest first.
         backlog = self.conn.execute(
@@ -222,6 +241,27 @@ class Discovery:
         db.log(self.conn, "discovery_run", stats.__dict__)
         self.conn.commit()
         return stats
+
+    # ---- Grants.gov: every hit is an open or forecast call, so no keyword filter ----
+    def _search_grantsgov(self, stats: RunStats) -> None:
+        g = self.cfg.get("grants_gov") or {}
+        for entry in g.get("keywords", []):
+            # an entry is a keyword, or {keyword, categories} to override the default categories
+            keyword = entry if isinstance(entry, str) else entry["keyword"]
+            categories = g.get("categories", "") if isinstance(entry, str) else entry.get("categories", "")
+            stats.queries += 1
+            try:
+                hits = self.grantsgov.search(keyword, rows=g.get("rows", 25), categories=categories)
+            except PROVIDER_ERRORS as err:
+                stats.errors.append(f"grants.gov {keyword!r}: {err}")
+                continue
+            stats.results += len(hits)
+            for r in hits:
+                if db.insert_lead(self.conn, url=r.link, source="grants.gov", query=r.query,
+                                  title=r.title, snippet=r.description):
+                    stats.new_leads += 1
+                    stats.keyword_matches += 1
+            self.conn.commit()
 
     # ---- funder watchlist: re-assess a page only when its text changes ----
     def _check_watchlist(self, stats: RunStats) -> None:
@@ -316,7 +356,7 @@ class Discovery:
         for link in links:
             if is_official_candidate(link, self.cfg):
                 return link
-        if src == "web" and is_official_candidate(r.link, self.cfg):
+        if src in ("web", "grants.gov") and is_official_candidate(r.link, self.cfg):
             return r.link
         for query in official_page_queries(triage.program_name, triage.funder):
             for hit in self.searcher.search(query, recency="", num=10):

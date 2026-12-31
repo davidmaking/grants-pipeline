@@ -25,6 +25,9 @@ def days_left(deadline: str, today: date | None = None) -> int | None:
 
 def runway(deadline: str, rolling: bool, today: date | None = None) -> int:
     left = days_left(deadline, today)
+    if left is not None and left > 3 * 365:
+        left = None  # a placeholder date (NSF uses 2076 for "accepted any time")
+        rolling = True
     if left is None:
         return 4 if rolling or not deadline else 3
     if left < 7:

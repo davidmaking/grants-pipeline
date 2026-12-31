@@ -17,9 +17,17 @@ SHEET_COLUMNS = [
 
 
 def cmd_queries(_args) -> None:
+    from .discover import generated_queries
+
     cfg = load_yaml("search.yaml")
     for q in cfg["linkedin_queries"] + cfg["web_queries"]:
         print(q)
+    print("# generated this week:")
+    for q in generated_queries(cfg):
+        print(q)
+    print("# Grants.gov keywords:")
+    for k in (cfg.get("grants_gov") or {}).get("keywords", []):
+        print(k)
 
 
 def cmd_discover(args) -> None:
@@ -33,7 +41,10 @@ def cmd_discover(args) -> None:
     llm = make_llm(s)
     print(f"Running discovery: search={s.search_provider}, fetch={s.fetch_provider}, "
           f"linkedin={'on' if linkedin else 'off'}, model={llm.name}")
-    stats = Discovery(search, fetcher, llm, conn, linkedin=linkedin).run(
+    from .grantsgov import GrantsGov
+
+    grantsgov = None if args.no_grantsgov else GrantsGov()
+    stats = Discovery(search, fetcher, llm, conn, linkedin=linkedin, grantsgov=grantsgov).run(
         max_queries=args.max_queries, max_candidates=args.max_candidates,
         recency=args.recency, watchlist=not args.no_watchlist,
     )
@@ -44,7 +55,7 @@ def cmd_discover(args) -> None:
               f"{llm.output_tokens:,} out{cost}")
     used = getattr(fetcher, "used", {})
     if used:
-        fallbacks = {u: f for u, f in used.items() if f != "DirectFetcher"}
+        fallbacks = {u: f for u, f in used.items() if f not in ("DirectFetcher", "GrantsGov")}
         if fallbacks:
             print("Pages fetched via fallback:")
             for u, f in fallbacks.items():
@@ -104,6 +115,7 @@ def main() -> None:
     d.add_argument("--recency", choices=["d", "w", "m", "y", ""], default=None,
                    help="override config: past day/week/month/year, or '' for any time")
     d.add_argument("--no-watchlist", action="store_true", help="skip the funder watchlist")
+    d.add_argument("--no-grantsgov", action="store_true", help="skip the Grants.gov search")
     d.add_argument("--no-linkedin", action="store_true",
                    help="skip the LinkedIn post scraper (always off unless SEARCH or FETCH uses Bright Data)")
     d.set_defaults(func=cmd_discover)
